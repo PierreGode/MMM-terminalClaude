@@ -49,7 +49,7 @@ Module.register("MMM-terminalClaude", {
 
 	notificationReceived (notification) {
 		if (notification === "MODULE_DOM_CREATED" && !this.config.alwaysShow) {
-			this.hide(0, { lockString: this.identifier });
+			this.hide(0, () => {}, { lockString: this.identifier });
 		}
 	},
 
@@ -65,8 +65,8 @@ Module.register("MMM-terminalClaude", {
 
 	updateVisibility () {
 		const visible = this.config.alwaysShow || Date.now() - this.lastWorking < this.config.hideDelay;
-		if (visible && this.hidden) this.show(this.config.fadeSpeed, { lockString: this.identifier });
-		else if (!visible && !this.hidden) this.hide(this.config.fadeSpeed, { lockString: this.identifier });
+		if (visible && this.hidden) this.show(this.config.fadeSpeed, () => {}, { lockString: this.identifier });
+		else if (!visible && !this.hidden) this.hide(this.config.fadeSpeed, () => {}, { lockString: this.identifier });
 	},
 
 	/* ---------- DOM ---------- */
