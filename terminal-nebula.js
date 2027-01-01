@@ -88,6 +88,44 @@
 		return { points: result, edges };
 	}
 
+	const LABEL_FONT = "11px monospace";
+	const LABEL_HEIGHT = 27;
+	const LABEL_GAP = 4;
+
+	// Give each box ({x, y, w}, preferred position) the nearest free spot inside W x H.
+	// Earlier boxes keep their place; if nothing is free, the least-overlapping spot wins.
+	function placeLabels(boxes, W, H) {
+		const h = LABEL_HEIGHT, gap = LABEL_GAP, placed = [];
+		for (const box of boxes) {
+			const maxX = Math.max(4, W - box.w - 4), maxY = Math.max(4, H - h - 4);
+			const px = clamp(box.x, 4, maxX), py = clamp(box.y, 4, maxY);
+			const xs = [px, 4, maxX], ys = [py, 4, maxY];
+			for (const o of placed) {
+				xs.push(o.x - box.w - gap, o.x + o.w + gap);
+				ys.push(o.y - h - gap, o.y + h + gap);
+			}
+			let best = null;
+			for (const x of xs) {
+				if (x < 4 || x > maxX) continue;
+				for (const y of ys) {
+					if (y < 4 || y > maxY) continue;
+					let overlap = 0;
+					for (const o of placed) {
+						const ox = Math.min(x + box.w, o.x + o.w) - Math.max(x, o.x) + gap;
+						const oy = Math.min(y, o.y) + h - Math.max(y, o.y) + gap;
+						if (ox > 0.01 && oy > 0.01) overlap += ox * oy;
+					}
+					const distance = Math.hypot(x - px, y - py);
+					if (!best || overlap < best.overlap || (overlap === best.overlap && distance < best.distance)) {
+						best = { x, y, w: box.w, overlap, distance };
+					}
+				}
+			}
+			placed.push(best);
+		}
+		return placed.map(({ x, y, w }) => ({ x, y, w }));
+	}
+
 	class TerminalClaudeNebula {
 		constructor(canvas, options) {
 			this.canvas = canvas;
@@ -150,10 +188,30 @@
 				}
 				Object.assign(st, { node, tx, ty, radius: radius * (node.root ? 1.12 : 0.91), present: true });
 			});
+			this.layoutLabels();
 			this.links = graph.links;
 			// Remove stale clusters once faded; strict cap even during rapid topology churn.
 			for (const [id, st] of this.states) if (!st.present && this.states.size > 18) this.states.delete(id);
 			if (this.reduced || !this.running) this.draw(performance.now(), true);
+		}
+
+		// Labels are placed from the clouds' resting positions, not their drifting ones,
+		// so they stay still and apart until the activity itself changes.
+		layoutLabels() {
+			const c = this.ctx, W = this.width, H = this.height;
+			c.font = LABEL_FONT;
+			const states = [...this.states.values()].filter(st => st.present);
+			const boxes = states.map((st) => {
+				st.label = short(st.node.label, 22);
+				st.detail = short(st.node.action, 32);
+				const w = Math.min(W - 8, Math.max(c.measureText(st.label).width + 20, c.measureText(st.detail).width + 14));
+				return { x: st.tx - w / 2, y: st.ty + st.radius * 0.59, w };
+			});
+			placeLabels(boxes, W, H).forEach((spot, i) => {
+				const st = states[i];
+				st.labelTarget = spot;
+				if (!st.labelPos) st.labelPos = { x: spot.x, y: spot.y };
+			});
 		}
 
 		start() {
@@ -270,16 +328,18 @@
 
 			// Crisp, subdued labels above the luminous mesh; text stays readable
 			// independently of the particle palette.
-			c.font = "11px monospace";
+			c.font = LABEL_FONT;
 			c.textBaseline = "middle";
 			for (const st of visible) {
-				const label = short(st.node.label, 22);
-				const detail = short(st.node.action, 32);
-				const box = Math.min(W - 8, Math.max(c.measureText(label).width + 20, c.measureText(detail).width + 14));
-				const x = clamp(st.cx - box/2, 4, W - box - 4);
-				const y = clamp(st.cy + st.radius * 0.59, 8, H - 31);
+				// A finished cluster's spot may already be taken, so drop its label at once
+				if (!st.present) continue;
+				const { label, detail } = st, box = st.labelTarget.w;
+				const ease = snap ? 1 : 0.16;
+				st.labelPos.x += (st.labelTarget.x - st.labelPos.x) * ease;
+				st.labelPos.y += (st.labelTarget.y - st.labelPos.y) * ease;
+				const { x, y } = st.labelPos;
 				c.globalAlpha = st.opacity;
-				c.fillStyle = "rgba(12,10,19,0.84)"; c.fillRect(x,y,box,27);
+				c.fillStyle = "rgba(12,10,19,0.2)"; c.fillRect(x,y,box,27);
 				c.fillStyle = st.node.running ? (KIND[st.node.kind] || KIND.other) : "#777";
 				c.fillRect(x,y,2,27);
 				c.save();
@@ -294,5 +354,6 @@
 
 	root.TerminalClaudeNebula = TerminalClaudeNebula;
 	TerminalClaudeNebula.buildGraph = buildGraph;
+	TerminalClaudeNebula.placeLabels = placeLabels;
 	if (typeof module !== "undefined" && module.exports) module.exports = TerminalClaudeNebula;
 })(typeof window !== "undefined" ? window : globalThis);

@@ -72,6 +72,28 @@ test("canvas draws and reuses clusters; RAF stops and reduced motion stays stati
 	assert.ok(staticRenderer.states.size>0);
 	delete global.document;delete global.matchMedia;delete global.requestAnimationFrame;delete global.cancelAnimationFrame;
 });
+function assertApart(boxes, W, H) {
+	boxes.forEach((a, i) => {
+		assert.ok(a.x >= 4 && a.x + a.w <= W - 4 + 0.01 && a.y >= 4 && a.y + 27 <= H - 4, "label inside canvas");
+		for (const b of boxes.slice(i + 1)) {
+			assert.ok(a.x + a.w <= b.x + 0.01 || b.x + b.w <= a.x + 0.01 || a.y + 27 <= b.y + 0.01 || b.y + 27 <= a.y + 0.01, "labels apart");
+		}
+	});
+}
+test("labels that do not collide stay where they are", () => {
+	const boxes = [{x:10,y:20,w:100},{x:200,y:20,w:100}];
+	assert.deepEqual(Nebula.placeLabels(boxes,460,340),boxes);
+});
+test("labels never overlap, for any cluster count and map width", () => {
+	global.document={createElement:canvas};
+	for (const width of [400,460,560]) for (let n=1;n<=9;n++) for (const long of [false,true]) {
+		const renderer=new Nebula(canvas(),{width,height:340,density:24});
+		const nodes=Array.from({length:n},(_,i)=>({id:"n"+i,label:"folder"+i,action:long?"x".repeat(60):"Read",root:i===0,running:true,kind:"read"}));
+		renderer.setGraph({nodes,links:[]});
+		assertApart([...renderer.states.values()].map(s=>({...s.labelPos,w:s.labelTarget.w})),width,340);
+	}
+	delete global.document;
+});
 test("module retains old layouts and reports only observed metrics", () => {
 	let m;
 	vm.runInNewContext(fs.readFileSync(require.resolve("../MMM-terminalClaude.js"),"utf8"),{
