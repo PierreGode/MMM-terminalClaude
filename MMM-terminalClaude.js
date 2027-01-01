@@ -16,7 +16,9 @@ Module.register("MMM-terminalClaude", {
 		maxLeaves: 4, // hybrid: files per folder star
 		maxSubagents: 4,
 		subagentActiveMs: 60 * 1000,
-		layout: "hybrid", // "hybrid" (repo bus with a star per folder) or "star"
+		layout: "nebula", // "nebula", "hybrid", or "star"
+		nebulaFps: 30,
+		nebulaDensity: 100,
 		mapWidth: 560,
 		mapHeight: 340,
 		fadeSpeed: 1000
@@ -36,11 +38,17 @@ Module.register("MMM-terminalClaude", {
 		this.lastWorking = 0;
 		this.mapSig = "";
 		this.built = false;
+		this.nebulaHistory = [];
 		this.sendSocketNotification("TC_CONFIG", this.config);
 		setInterval(() => {
 			this.updateUsage();
 			this.updateVisibility();
+			this.syncNebula();
 		}, 1000);
+	},
+
+	getScripts () {
+		return ["terminal-nebula.js"];
 	},
 
 	getStyles () {
@@ -56,11 +64,14 @@ Module.register("MMM-terminalClaude", {
 	socketNotificationReceived (notification, payload) {
 		if (notification !== "TC_DATA") return;
 		this.tc = payload;
+		if (this.config.layout === "nebula") this.recordNebulaSample(payload);
 		if (payload.working) this.lastWorking = Date.now();
 		this.updateMap();
 		this.updateNow();
+		this.updateNebulaMetrics();
 		this.updateUsage();
 		this.updateVisibility();
+		this.syncNebula();
 	},
 
 	updateVisibility () {
@@ -71,23 +82,34 @@ Module.register("MMM-terminalClaude", {
 
 	/* ---------- DOM ---------- */
 
+	syncNebula () {
+		if (!this.nebula) return;
+		const visible = this.config.alwaysShow || Date.now() - this.lastWorking < this.config.hideDelay;
+		if (visible && !document.hidden && this.nebula.canvas.isConnected) this.nebula.start();
+		else this.nebula.stop();
+	},
+
 	getDom () {
 		const w = document.createElement("div");
-		w.className = "tc-wrap";
+		if (this.nebula) { this.nebula.stop(); this.nebula = null; }
+		w.className = "tc-wrap" + (this.config.layout === "nebula" ? " tc-nebula-wrap" : "");
 		w.innerHTML = `
 			<div class="tc-left">
 				<div class="tc-map"></div>
+				${this.config.layout === "nebula" ? '<div class="tc-nebula-metrics"></div>' : ""}
 				<div class="tc-now"></div>
 			</div>
 			<div class="tc-usage"></div>`;
 		this.el = {
 			map: w.querySelector(".tc-map"),
+			metrics: w.querySelector(".tc-nebula-metrics"),
 			now: w.querySelector(".tc-now"),
 			usage: w.querySelector(".tc-usage")
 		};
 		this.mapSig = "";
 		this.updateMap();
 		this.updateNow();
+		this.updateNebulaMetrics();
 		this.updateUsage();
 		return w;
 	},
@@ -107,9 +129,27 @@ Module.register("MMM-terminalClaude", {
 		if (!this.el || !this.tc) return;
 		const sessions = this.tc.sessions.filter((s) => this.config.showIdleSessions || s.status === "busy" || s.subagents.length);
 		// Only rebuild the SVG when the structure changes, so CSS animations don't restart
-		const sig = JSON.stringify(sessions.map((s) => [s.id, s.status, s.activity.map((a) => [a.repo, a.group, a.kind, a.target, a.tool, a.running, a.count]), s.subagents.map((a) => [a.id, a.current && a.current.target])]));
+		const sig = JSON.stringify(sessions.map((s) => [s.id, s.status, s.activity.map((a) => [a.repo, a.group, a.kind, a.target, a.tool, a.running, a.count]), s.subagents.map((a) => [a.id, a.type, a.description, a.current && a.current.tool, a.current && a.current.target])]));
 		if (sig === this.mapSig) return;
 		this.mapSig = sig;
+		if (this.config.layout === "nebula" && typeof TerminalClaudeNebula !== "undefined") {
+			if (!this.nebula) {
+				const canvas = document.createElement("canvas");
+				canvas.style.width = this.config.mapWidth + "px";
+				canvas.style.height = this.config.mapHeight + "px";
+				canvas.setAttribute("role", "img");
+				this.el.map.replaceChildren(canvas);
+				this.nebula = new TerminalClaudeNebula(canvas, {
+					width: this.config.mapWidth, height: this.config.mapHeight,
+					fps: this.config.nebulaFps, density: this.config.nebulaDensity
+				});
+			}
+			const graph = TerminalClaudeNebula.buildGraph(sessions, this.config);
+			this.nebula.canvas.setAttribute("aria-label", graph.nodes.length
+				? graph.nodes.map(n => n.label + ": " + n.action).join("; ") : "No active Claude sessions");
+			this.nebula.setGraph(graph);
+			return;
+		}
 		this.el.map.innerHTML = this.config.layout === "star" ? this.renderStar(sessions) : this.renderHybrid(sessions);
 	},
 
@@ -299,6 +339,31 @@ Module.register("MMM-terminalClaude", {
 			const subs = s.subagents.length ? ` <span class="tc-dim">+${s.subagents.length} agent${s.subagents.length > 1 ? "s" : ""}</span>` : "";
 			const repo = (c && c.repoName) || s.repoName || s.name;
 			return `<div class="tc-now-row"><span class="tc-dot"></span><b>${this.esc(repo)}</b> ${what}${subs}</div>`;
+		}).join("");
+	},
+
+	/* Actual counts sampled from each TC_DATA notification (not simulated telemetry). */
+	recordNebulaSample (payload) {
+		const active = payload.sessions.filter(s => this.isBusy(s));
+		this.nebulaHistory.push([
+			active.length,
+			active.reduce((n, s) => n + s.subagents.length, 0),
+			active.reduce((n, s) => n + s.activity.filter(a => a.running).length, 0)
+		]);
+		if (this.nebulaHistory.length > 40) this.nebulaHistory.shift();
+	},
+
+	updateNebulaMetrics () {
+		if (!this.el || !this.el.metrics || !this.nebulaHistory.length) return;
+		const history = this.nebulaHistory;
+		const labels = ["Active sessions", "Active subagents", "Running tools"];
+		const colors = ["#ffa5b9", "#c89cfc", "#8ce3ed"];
+		this.el.metrics.innerHTML = labels.map((label, i) => {
+			const values = history.map(s => s[i]);
+			const max = Math.max(1, ...values);
+			const points = values.map((v, j) => `${j * 90 / 39},${19 - 17 * v / max}`).join(" ");
+			const trend = values.length > 1 ? `<polyline points="${points}" fill="none" stroke="${colors[i]}" stroke-width="1"/>` : "";
+			return `<div class="tc-nebula-stat"><span>${label}</span><b>${values[values.length - 1]}</b><svg aria-hidden="true" viewBox="0 0 90 20">${trend}</svg></div>`;
 		}).join("");
 	},
 
